@@ -1,0 +1,187 @@
+name: hrm-assistant
+x-db: &db
+  image: postgres:17-bookworm
+  restart: unless-stopped
+  mem_limit: 384m
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d $$POSTGRES_DB"]
+    interval: 4s
+    timeout: 3s
+    retries: 30
+
+x-source: &source
+  SOURCE_DB: ${SOURCE_DB:?}
+  GENERATOR_PASSWORD: ${GENERATOR_PASSWORD:?}
+  EMPLOYEES: ${EMPLOYEES:-500}
+  HISTORY_DAYS: ${HISTORY_DAYS:-90}
+  RANDOM_SEED: ${RANDOM_SEED:-42}
+  EVENT_SECONDS: ${EVENT_SECONDS:-5}
+
+x-python: &python
+  build:
+    context: .
+    target: runtime
+  image: ${COMPOSE_PROJECT_NAME}-python
+  mem_limit: 256m
+  depends_on:
+    postgres-source: {condition: service_healthy}
+
+services:
+  postgres-source:
+    <<: *db
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_slot_wal_keep_size=512MB"]
+    environment:
+      POSTGRES_DB: ${SOURCE_DB:?}
+      POSTGRES_PASSWORD: ${SOURCE_ADMIN_PASSWORD:?}
+      GENERATOR_PASSWORD: ${GENERATOR_PASSWORD:?}
+      MONITOR_PASSWORD: ${MONITOR_PASSWORD:?}
+      CDC_PASSWORD: ${CDC_PASSWORD:?}
+    ports: ["127.0.0.1:${SOURCE_PORT:?}:5432"]
+    volumes:
+      - source:/var/lib/postgresql/data
+      - ./database/source:/docker-entrypoint-initdb.d:ro
+
+  seed:
+    <<: *python
+    environment: *source
+    command: python -m data_generator.generate_initial_data
+    restart: "no"
+
+  generator:
+    <<: *python
+    environment: *source
+    depends_on:
+      seed: {condition: service_completed_successfully}
+    command: python -m data_generator.stream_generator
+    restart: on-failure
+
+  test:
+    <<: *python
+    build: {context: ., target: ui}
+    image: ${COMPOSE_PROJECT_NAME}-ui
+    mem_limit: 768m
+    profiles: [test]
+    environment:
+      <<: *source
+      MONITOR_PASSWORD: ${MONITOR_PASSWORD:?}
+      TEST_PROJECT: ${COMPOSE_PROJECT_NAME}
+      WAREHOUSE_DB: ${WAREHOUSE_DB:?}
+      WRITER_PASSWORD: ${WRITER_PASSWORD:?}
+    volumes:
+      - stream:/state:ro
+      - ./tests:/app/tests:ro
+    command: python -m pytest -p no:cacheprovider -q
+
+  kafka:
+    image: apache/kafka:3.9.1
+    mem_limit: 1g
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:29092,CONTROLLER://:29093,EXTERNAL://:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:${KAFKA_PORT:?}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data/logs
+      KAFKA_LOG_RETENTION_HOURS: 48
+      KAFKA_LOG_SEGMENT_BYTES: 33554432
+      KAFKA_LOG_RETENTION_BYTES: 268435456
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    ports: ["127.0.0.1:${KAFKA_PORT:?}:9092"]
+    volumes: ["broker:/var/lib/kafka/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --list >/dev/null"]
+      interval: 20s
+      timeout: 15s
+      retries: 10
+      start_period: 25s
+
+  connect:
+    image: quay.io/debezium/connect:3.3.1.Final
+    depends_on:
+      kafka: {condition: service_healthy}
+    mem_limit: 1200m
+    restart: unless-stopped
+    ports: ["127.0.0.1:${CONNECT_PORT:?}:8083"]
+    environment:
+      BOOTSTRAP_SERVERS: kafka:29092
+      GROUP_ID: hrm-connect
+      CONFIG_STORAGE_TOPIC: hrm-connect-config
+      OFFSET_STORAGE_TOPIC: hrm-connect-offset
+      STATUS_STORAGE_TOPIC: hrm-connect-status
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_CONFIG_PROVIDERS: env
+      CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+      CDC_PASSWORD: ${CDC_PASSWORD:?}
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx640m
+
+  register:
+    <<: *python
+    command: python -m debezium.register_connector
+    environment:
+      SOURCE_DB: ${SOURCE_DB:?}
+    depends_on:
+      seed: {condition: service_completed_successfully}
+      connect: {condition: service_started}
+
+  warehouse:
+    <<: *db
+    environment:
+      POSTGRES_DB: ${WAREHOUSE_DB:?}
+      POSTGRES_PASSWORD: ${WAREHOUSE_ADMIN_PASSWORD:?}
+      WRITER_PASSWORD: ${WRITER_PASSWORD:?}
+      MONITOR_PASSWORD: ${MONITOR_PASSWORD:?}
+    ports: ["127.0.0.1:${WAREHOUSE_PORT:?}:5432"]
+    volumes:
+      - warehouse:/var/lib/postgresql/data
+      - ./database/warehouse:/docker-entrypoint-initdb.d:ro
+
+  spark:
+    build:
+      context: .
+      dockerfile: spark/Dockerfile
+    depends_on:
+      warehouse: {condition: service_healthy}
+      register: {condition: service_completed_successfully}
+    ports: ["127.0.0.1:${SPARK_PORT:?}:4040"]
+    mem_limit: 2200m
+    restart: on-failure
+    volumes: ["stream:/state"]
+    environment:
+      WAREHOUSE_DB: ${WAREHOUSE_DB:?}
+      WRITER_PASSWORD: ${WRITER_PASSWORD:?}
+
+  dashboard:
+    build: {context: ., target: ui}
+    image: ${COMPOSE_PROJECT_NAME}-ui
+    restart: unless-stopped
+    mem_limit: 768m
+    command: streamlit run frontend/app.py --server.address=0.0.0.0 --server.headless=true --server.fileWatcherType=none
+    ports: ["127.0.0.1:${UI_PORT:?}:8501"]
+    environment:
+      SOURCE_DB: ${SOURCE_DB:?}
+      WAREHOUSE_DB: ${WAREHOUSE_DB:?}
+      MONITOR_PASSWORD: ${MONITOR_PASSWORD:?}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.openai.com/v1}
+    volumes: ["stream:/state:ro"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health',timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  warehouse:
+  stream:
+  broker:
+  source:

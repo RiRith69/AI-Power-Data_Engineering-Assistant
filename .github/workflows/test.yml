@@ -1,0 +1,23 @@
+name: Pipeline verification
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      COMPOSE_PROJECT_NAME: hrmtest
+      COMPOSE_ENV_FILES: .env.test
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/configure.py --test
+      - run: docker compose --profile test build
+      - run: docker compose up -d
+      - run: docker compose run --rm --no-deps test pip check
+      - run: docker compose run --rm --no-deps test ruff check --no-cache .
+      - run: docker compose run --rm --no-deps test ruff format --check --no-cache .
+      - run: docker compose run --rm --no-deps test python -m scripts.wait_ready
+      - run: docker compose run --rm --no-deps test
+      - if: always()
+        run: docker compose down
